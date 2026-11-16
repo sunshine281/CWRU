@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CWRU 振动信号分析台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">
+      <svg viewBox="0 0 40 28" width="34" height="24" aria-hidden="true">
+        <path d="M2 20 L6 20 L7 12 L9 24 L11 6 L13 22 L15 10 L17 20 L21 20 L26 18 L31 19 L38 19"
+              fill="none" stroke="#4ea8ff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div>
+      <h1>CWRU 振动信号分析台</h1>
+      <p>驱动端加速度 · 原始波形 / 幅值谱 / 带通包络解调</p>
+    </div>
+  </div>
+
+  <div class="pickers">
+    <label class="field">
+      <span>数据文件</span>
+      <select id="fileSel"></select>
+    </label>
+    <label class="field narrow">
+      <span>通道</span>
+      <select id="chSel"></select>
+    </label>
+    <label class="field narrow">
+      <span>采样率</span>
+      <select id="fsSel">
+        <option value="12000">12 kHz</option>
+        <option value="48000">48 kHz</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="badges">
+    <span class="badge" id="classBadge">—</span>
+    <span class="badge ghost" id="rpmBadge">—</span>
+  </div>
+</header>
+
+<main class="layout">
+  <div class="plots">
+
+    <section class="panel" id="panelWave">
+      <div class="phead">
+        <h2><i class="dot" style="background:#4ea8ff"></i>原始波形<span class="unit">g</span></h2>
+        <div class="ptools">
+          <span class="hint" id="waveHint">拖动下方缩略图平移窗口</span>
+          <select id="winSel" class="mini"></select>
+          <button class="icon" data-png="cvWave" title="导出 PNG">⭳</button>
+        </div>
+      </div>
+      <div class="pbody"><canvas id="cvWave"></canvas></div>
+      <div class="minimap"><canvas id="cvMini"></canvas></div>
+    </section>
+
+    <section class="panel" id="panelSpec">
+      <div class="phead">
+        <h2><i class="dot" style="background:#a78bfa"></i>幅值谱
+          <span class="hint inline">← 在此图上按住左右拖拽，选择解调频带 →</span>
+        </h2>
+        <div class="ptools">
+          <button class="chip" id="btnDb">dB</button>
+          <button class="chip" id="btnFull">全频段</button>
+          <button class="icon" data-png="cvSpec" title="导出 PNG">⭳</button>
+        </div>
+      </div>
+      <div class="pbody"><canvas id="cvSpec"></canvas></div>
+    </section>
+
+    <div class="row2">
+      <section class="panel" id="panelEnv">
+        <div class="phead">
+          <h2><i class="dot" style="background:#fbbf24"></i>包络波形
+            <span class="unit" id="envBandTag">—</span>
+          </h2>
+          <div class="ptools">
+            <button class="icon" data-png="cvEnv" title="导出 PNG">⭳</button>
+          </div>
+        </div>
+        <div class="pbody"><canvas id="cvEnv"></canvas></div>
+      </section>
+
+      <section class="panel" id="panelEnvSpec">
+        <div class="phead">
+          <h2><i class="dot" style="background:#fb7185"></i>包络谱<span class="unit">故障频率已标注</span></h2>
+          <div class="ptools">
+            <button class="chip" id="btnEnvFull">0–1 kHz</button>
+            <button class="icon" data-png="cvEnvSpec" title="导出 PNG">⭳</button>
+          </div>
+        </div>
+        <div class="pbody"><canvas id="cvEnvSpec"></canvas></div>
+        <div class="legend" id="envLegend"></div>
+      </section>
+    </div>
+  </div>
+
+  <aside class="side">
+    <div class="side-scroll">
+    <div class="card conclusion" id="conclusion">
+      <h3>判读提示</h3>
+      <p id="conclusionText">选择文件后自动分析…</p>
+    </div>
+
+    <div class="card">
+      <h3>解调频带</h3>
+      <div class="bandrow">
+        <label><span>下限 Hz</span><input id="inLo" type="number" step="50" min="1"></label>
+        <label><span>上限 Hz</span><input id="inHi" type="number" step="50" min="2"></label>
+        <label class="ord"><span>阶数</span>
+          <select id="ordSel">
+            <option>2</option><option>3</option><option selected>4</option>
+            <option>5</option><option>6</option>
+          </select>
+        </label>
+      </div>
+      <div class="presets" id="presets">
+        <button data-lo="500" data-hi="2000">0.5–2k</button>
+        <button data-lo="1000" data-hi="2000">1–2k</button>
+        <button data-lo="2000" data-hi="3000">2–3k</button>
+        <button data-lo="2000" data-hi="4000" class="on">2–4k</button>
+        <button data-lo="3000" data-hi="4000">3–4k</button>
+        <button data-lo="3000" data-hi="5000">3–5k</button>
+      </div>
+      <div class="btns">
+        <button class="primary" id="btnApply">应用频带</button>
+        <button class="ghost" id="btnSuggest">智能选带</button>
+      </div>
+      <p class="note" id="suggestNote">智能选带按「带通信号峭度最大」挑共振带，即冲击成分最强的区间。</p>
+    </div>
+
+    <div class="card">
+      <h3>故障特征频率</h3>
+      <table class="ftable" id="faultTable"></table>
+      <p class="note">依据 SKF 6205-2RS JEM（9 颗滚珠，d/D = 0.2034），由转速推算。</p>
+    </div>
+
+    <div class="card">
+      <h3>全记录指标</h3>
+      <div class="stats" id="statBox"></div>
+    </div>
+
+    <div class="card">
+      <h3>当前样本</h3>
+      <dl class="kv compact" id="metaBox"></dl>
+    </div>
+
+    </div>
+    <div class="side-foot">
+      <button class="wide" id="btnCompare">对比全部文件（同一频带）</button>
+      <p class="foot">数据目录：CWRU/*.mat</p>
+    </div>
+  </aside>
+</main>
+
+<div class="modal" id="modal">
+  <div class="modal-box">
+    <header>
+      <h2>同频带包络特征对比</h2>
+      <p id="modalSub">—</p>
+      <button class="icon close" id="btnClose">✕</button>
+    </header>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
