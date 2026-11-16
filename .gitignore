@@ -1,0 +1,58 @@
+# ===== Python 字节码 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+ENV/
+python_env/
+
+# ===== 密钥 =====
+.env
+.env.*
+!.env.example
+
+# ===== IDE =====
+.idea/
+.vscode/
+*.swp
+
+# ===== 日志 =====
+*.log
+logs/
+
+# ===== 数据集：CWRU 原始 .mat 不进仓库 =====
+# 数据获取方式见 README「数据准备」，目录结构由 .gitkeep 保留
+CWRU/*.mat
+CWRU/*.npy
+CWRU/*.csv
+
+# ===== 模型权重与检查点 =====
+*.pth
+*.pt
+*.ckpt
+*.onnx
+checkpoints/
+runs/
+lightning_logs/
+
+# ===== 运行产物 =====
+outputs/
+results/
+*.png
+*.jpg
+
+# ===== 其他二进制 =====
+*.zip
+*.tar
+*.tar.gz
+*.bin
+
+# ===== 操作系统 =====
+.DS_Store
+Thumbs.db
+desktop.ini
