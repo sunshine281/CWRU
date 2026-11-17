@@ -52,8 +52,9 @@
       <div class="phead">
         <h2><i class="dot" style="background:#4ea8ff"></i>原始波形<span class="unit">g</span></h2>
         <div class="ptools">
-          <span class="hint" id="waveHint">拖动下方缩略图平移窗口</span>
+          <span class="hint" id="waveHint">拖缩略图平移 · 滚轮缩放 · Shift 纵轴 · 右键打点</span>
           <select id="winSel" class="mini"></select>
+          <button class="icon" data-reset="cvWave" title="重置缩放（图内双击同样有效）">↺</button>
           <button class="icon" data-png="cvWave" title="导出 PNG">⭳</button>
         </div>
       </div>
@@ -64,11 +65,16 @@
     <section class="panel" id="panelSpec">
       <div class="phead">
         <h2><i class="dot" style="background:#a78bfa"></i>幅值谱
-          <span class="hint inline">← 在此图上按住左右拖拽，选择解调频带 →</span>
+          <span class="hint inline">拖拽选带 · 滚轮缩放 · 右键打点</span>
         </h2>
         <div class="ptools">
+          <span class="seg" id="segScope">
+            <button data-scope="win" class="on" title="只算当前窗口那一段">跟随窗口</button>
+            <button data-scope="all" title="整段记录分段平均，谱线更平滑">全记录</button>
+          </span>
           <button class="chip" id="btnDb">dB</button>
           <button class="chip" id="btnFull">全频段</button>
+          <button class="icon" data-reset="cvSpec" title="重置缩放（图内双击同样有效）">↺</button>
           <button class="icon" data-png="cvSpec" title="导出 PNG">⭳</button>
         </div>
       </div>
@@ -82,6 +88,7 @@
             <span class="unit" id="envBandTag">—</span>
           </h2>
           <div class="ptools">
+            <button class="icon" data-reset="cvEnv" title="重置缩放（图内双击同样有效）">↺</button>
             <button class="icon" data-png="cvEnv" title="导出 PNG">⭳</button>
           </div>
         </div>
@@ -93,6 +100,7 @@
           <h2><i class="dot" style="background:#fb7185"></i>包络谱<span class="unit">故障频率已标注</span></h2>
           <div class="ptools">
             <button class="chip" id="btnEnvFull">0–1 kHz</button>
+            <button class="icon" data-reset="cvEnvSpec" title="重置缩放（图内双击同样有效）">↺</button>
             <button class="icon" data-png="cvEnvSpec" title="导出 PNG">⭳</button>
           </div>
         </div>
@@ -104,11 +112,6 @@
 
   <aside class="side">
     <div class="side-scroll">
-    <div class="card conclusion" id="conclusion">
-      <h3>判读提示</h3>
-      <p id="conclusionText">选择文件后自动分析…</p>
-    </div>
-
     <div class="card">
       <h3>解调频带</h3>
       <div class="bandrow">
@@ -136,14 +139,24 @@
       <p class="note" id="suggestNote">智能选带按「带通信号峭度最大」挑共振带，即冲击成分最强的区间。</p>
     </div>
 
-    <div class="card">
-      <h3>故障特征频率</h3>
-      <table class="ftable" id="faultTable"></table>
-      <p class="note">依据 SKF 6205-2RS JEM（9 颗滚珠，d/D = 0.2034），由转速推算。</p>
+    <div class="card conclusion" id="conclusion">
+      <h3>判读提示</h3>
+      <p id="conclusionText">选择文件后自动分析…</p>
     </div>
 
     <div class="card">
-      <h3>全记录指标</h3>
+      <h3>故障特征频率</h3>
+      <table class="ftable" id="faultTable"></table>
+      <p class="note" id="faultNote">—</p>
+    </div>
+
+    <div class="card">
+      <h3>参数从哪来</h3>
+      <div class="prov" id="provBox"></div>
+    </div>
+
+    <div class="card">
+      <h3 id="statTitle">当前窗口指标</h3>
       <div class="stats" id="statBox"></div>
     </div>
 

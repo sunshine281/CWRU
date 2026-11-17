@@ -12,6 +12,7 @@ const FAM = {
 };
 const FCOL = { FTF: '#94a3b8', BSF: '#fbbf24', BPFO: '#4ade80', BPFI: '#f472b6' };
 const FNAME = { FTF: 'FTF 保持架', BSF: 'BSF 滚动体', BPFO: 'BPFO 外圈', BPFI: 'BPFI 内圈' };
+const CH_CN = { DE: '驱动端加速度', FE: '风扇端加速度', BA: '基座加速度' };
 
 function b64f32(str) {
   const bin = atob(str), n = bin.length, u8 = new Uint8Array(n);
@@ -67,10 +68,13 @@ class Plot {
       xfmt: fmtHz, yfmt: (v) => fmtNum(v, 2),
       xlabel: '', ylabel: '', empty: '加载中…',
       selectable: false, onBand: null, onWheel: null,
-      hoverFmt: null, zeroBase: false,
+      hoverFmt: null, zeroBase: false, xunit: '', yunit: '',
     }, opts);
     this.series = []; this.markers = []; this.band = null; this.hover = null;
     this.xr = [0, 1]; this.yr = [-1, 1];
+    this.bxr = [0, 1]; this.byr = [-1, 1];
+    this.zoomX = [0, 1]; this.zoomY = [0, 1];
+    this.pin = null;
     this.w = 1; this.h = 1;
     this._xAt = null;
     this._bind();
@@ -81,6 +85,44 @@ class Plot {
   px(v) { const a = this.area(); return a.x + (v - this.xr[0]) / (this.xr[1] - this.xr[0] || 1) * a.w; }
   py(v) { const a = this.area(); return a.y + a.h - (v - this.yr[0]) / (this.yr[1] - this.yr[0] || 1) * a.h; }
   valX(px) { const a = this.area(); return this.xr[0] + (px - a.x) / a.w * (this.xr[1] - this.xr[0]); }
+  valY(py) { const a = this.area(); return this.yr[0] + (a.y + a.h - py) / a.h * (this.yr[1] - this.yr[0]); }
+
+  /* --- 视图：基础范围 + 缩放比例（比例式，重新取数后仍保持同一相对视窗） --- */
+  setBase(xr, yr) {
+    this.bxr = xr; this.byr = yr;
+    this.applyView();
+  }
+  applyView() {
+    const bx = this.bxr, by = this.byr;
+    const sx = (bx[1] - bx[0]) || 1, sy = (by[1] - by[0]) || 1;
+    let x0 = bx[0] + this.zoomX[0] * sx, x1 = bx[0] + this.zoomX[1] * sx;
+    let y0 = by[0] + this.zoomY[0] * sy, y1 = by[0] + this.zoomY[1] * sy;
+    if (x1 - x0 <= 0) x1 = x0 + sx * 1e-3;
+    if (y1 - y0 <= 0) y1 = y0 + sy * 1e-3;
+    this.xr = [x0, x1]; this.yr = [y0, y1];
+  }
+  zoomAt(anchor, k, axis) {
+    const base = axis === 'y' ? this.byr : this.bxr;
+    const span = (base[1] - base[0]) || 1;
+    const A = (anchor - base[0]) / span;
+    let [f0, f1] = axis === 'y' ? this.zoomY : this.zoomX;
+    let n0 = A - (A - f0) * k, n1 = A + (f1 - A) * k;
+    n0 = Math.max(0, Math.min(1, n0)); n1 = Math.max(0, Math.min(1, n1));
+    if (n1 - n0 < 1e-4) return;
+    if (axis === 'y') this.zoomY = [n0, n1]; else this.zoomX = [n0, n1];
+    this.applyView();
+  }
+  resetZoom() {
+    this.zoomX = [0, 1]; this.zoomY = [0, 1];
+    this.applyView(); this.draw();
+  }
+  valueAt(v) {
+    const s = this.series[0];
+    if (!s || !s.x || !s.x.length) return null;
+    const i = nearestIdx(s.x, v);
+    if (s.kind === 'mm') return (s.ymin[i] + s.ymax[i]) / 2;
+    return s.y ? s.y[i] : null;
+  }
 
   resize() {
     const r = this.cv.getBoundingClientRect();
@@ -174,7 +216,8 @@ class Plot {
     // 频率标注
     if (this.markers.length) this._drawMarkers(ctx, a);
 
-    // 悬停十字线
+    // 光标打点 + 悬停十字线
+    if (this.pin) this._drawPin(ctx, a);
     if (this.hover) this._drawHover(ctx, a);
 
     // 坐标轴
@@ -257,24 +300,78 @@ class Plot {
     }
   }
 
+  /* 轴上的读数小片 */
+  _chip(ctx, cx, cy, text, align) {
+    const a = this.area();
+    ctx.font = '10px "SF Mono", Consolas, monospace';
+    const bw = Math.ceil(ctx.measureText(text).width) + 10, bh = 14;
+    let bx = align === 'right' ? cx - bw : cx - bw / 2;
+    let by = align === 'right' ? cy - bh / 2 : cy;
+    bx = Math.max(1, Math.min(this.w - bw - 1, bx));
+    by = Math.max(1, Math.min(this.h - bh - 1, by));
+    ctx.fillStyle = 'rgba(32,48,66,.96)';
+    ctx.strokeStyle = '#39536e'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.rect(bx + .5, by + .5, bw, bh); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#cfe3f7'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + 5, by + bh / 2 + .5);
+  }
+
+  _drawPin(ctx, a) {
+    const p = this.pin;
+    const x = Math.round(this.px(p.x)) + .5;
+    if (x < a.x - 2 || x > a.x + a.w + 2) return;
+    ctx.strokeStyle = 'rgba(251,191,36,.85)'; ctx.lineWidth = 1; ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(x, a.y); ctx.lineTo(x, a.y + a.h); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(251,191,36,.95)';
+    ctx.beginPath();
+    ctx.moveTo(x, a.y + 1); ctx.lineTo(x - 4, a.y + 7); ctx.lineTo(x + 4, a.y + 7);
+    ctx.closePath(); ctx.fill();
+    this._chip(ctx, x, a.y + a.h + 3, this.o.xfmt(p.x), 'center');
+  }
+
   _drawHover(ctx, a) {
     const hv = this.hover;
-    if (hv.xp == null) return;
+    if (!hv || hv.xp == null) return;
     const x = Math.round(hv.xp) + .5;
-    ctx.strokeStyle = '#5d738c';
-    ctx.globalAlpha = .75; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+
+    ctx.strokeStyle = '#6b8299'; ctx.globalAlpha = .8; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(x, a.y); ctx.lineTo(x, a.y + a.h); ctx.stroke();
+    if (hv.yp != null) {
+      const y = Math.round(hv.yp) + .5;
+      ctx.beginPath(); ctx.moveTo(a.x, y); ctx.lineTo(a.x + a.w, y); ctx.stroke();
+    }
     ctx.setLineDash([]); ctx.globalAlpha = 1;
-    if (hv.text) {
+
+    if (hv.yp != null) {
+      ctx.fillStyle = '#9dc4e6';
+      ctx.beginPath(); ctx.arc(x, hv.yp, 2.6, 0, 6.2832); ctx.fill();
+    }
+    // 轴上读数
+    this._chip(ctx, x, a.y + a.h + 3, this.o.xfmt(hv.vx), 'center');
+    if (hv.yp != null) this._chip(ctx, a.x - 4, hv.yp, this.o.yfmt(hv.vy), 'right');
+
+    // 提示框：数值 + 与打点的差值
+    const lines = [];
+    if (hv.text) lines.push(hv.text);
+    if (this.pin && hv.vx != null) {
+      const dx = hv.vx - this.pin.x;
+      const dy = hv.vy != null && this.pin.y != null ? hv.vy - this.pin.y : null;
+      lines.push(`Δ ${this.o.xfmt(Math.abs(dx))}${this.o.xunit}${dy == null ? '' : ' · ' + this.o.yfmt(Math.abs(dy)) + this.o.yunit}`);
+    }
+    if (lines.length) {
       ctx.font = '11px "SF Mono", Consolas, monospace';
-      const tw = ctx.measureText(hv.text).width + 14;
-      const bw = tw, bh = 20;
-      let bx = x + 10; if (bx + bw > a.x + a.w) bx = x - bw - 10;
+      const tw = Math.max(...lines.map((t) => ctx.measureText(t).width)) + 14;
+      const bh = 8 + lines.length * 14;
+      let bx = x + 12; if (bx + tw > a.x + a.w) bx = x - tw - 12;
       const by = a.y + 8;
-      ctx.fillStyle = 'rgba(13,20,29,.94)'; ctx.strokeStyle = '#2c3d51';
-      ctx.beginPath(); ctx.rect(bx, by, bw, bh); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#dbe6f3'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-      ctx.fillText(hv.text, bx + 7, by + bh / 2 + .5);
+      ctx.fillStyle = 'rgba(13,20,29,.95)'; ctx.strokeStyle = '#2c3d51';
+      ctx.beginPath(); ctx.rect(bx, by, tw, bh); ctx.fill(); ctx.stroke();
+      ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+      lines.forEach((t, i) => {
+        ctx.fillStyle = i === 0 ? '#dbe6f3' : '#fbbf24';
+        ctx.fillText(t, bx + 7, by + 11 + i * 14);
+      });
     }
   }
 
@@ -283,6 +380,7 @@ class Plot {
     cv.addEventListener('pointermove', (e) => {
       const r = cv.getBoundingClientRect();
       const mx = e.clientX - r.left;
+      const my = e.clientY - r.top;
       const a = this.area();
       if (this._dragging) {
         this._dragTo = this.valX(Math.max(a.x, Math.min(a.x + a.w, mx)));
@@ -291,12 +389,41 @@ class Plot {
         this.draw();
         return;
       }
-      if (mx < a.x || mx > a.x + a.w) { this.hover = null; this.draw(); return; }
+      if (mx < a.x || mx > a.x + a.w || my < a.y || my > a.y + a.h) {
+        if (this.hover) { this.hover = null; this.draw(); }
+        return;
+      }
       const v = this.valX(mx);
-      this.hover = { xp: mx, text: this.o.hoverFmt ? this.o.hoverFmt(v, this) : null };
+      const snap = this.valueAt(v);
+      const vy = snap == null ? this.valY(my) : snap;
+      this.hover = {
+        xp: mx, vx: v,
+        yp: this.py(vy), vy,
+        text: this.o.hoverFmt ? this.o.hoverFmt(v, this, vy) : null,
+      };
       this.draw();
     });
     cv.addEventListener('pointerleave', () => { this.hover = null; this.draw(); });
+
+    // 右键打点 / 取消打点
+    cv.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const r = cv.getBoundingClientRect(), a = this.area();
+      const mx = e.clientX - r.left, my = e.clientY - r.top;
+      if (mx < a.x || mx > a.x + a.w) return;
+      const v = this.valX(mx);
+      if (this.pin && Math.abs(this.px(this.pin.x) - mx) < 6) {
+        this.pin = null;
+      } else {
+        const snap = this.valueAt(v);
+        this.pin = { x: v, y: snap == null ? this.valY(my) : snap };
+      }
+      this.draw();
+    });
+
+    // 双击复位缩放
+    cv.addEventListener('dblclick', () => this.resetZoom());
+
     if (this.o.selectable) {
       cv.addEventListener('pointerdown', (e) => {
         const r = cv.getBoundingClientRect();
@@ -320,13 +447,18 @@ class Plot {
         this.o.onBand && this.o.onBand(lo, hi);
       });
     }
+
+    // 滚轮：横轴缩放；Shift+滚轮：纵轴缩放
     cv.addEventListener('wheel', (e) => {
-      if (!this.o.onWheel) return;
+      if (!this.series.length) return;
       e.preventDefault();
-      const r = cv.getBoundingClientRect();
-      const a = this.area();
+      const r = cv.getBoundingClientRect(), a = this.area();
       const mx = Math.max(a.x, Math.min(a.x + a.w, e.clientX - r.left));
-      this.o.onWheel(this.valX(mx), e.deltaY > 0 ? 1.35 : 1 / 1.35);
+      const my = Math.max(a.y, Math.min(a.y + a.h, e.clientY - r.top));
+      const k = e.deltaY > 0 ? 1.3 : 1 / 1.3;
+      if (e.shiftKey) this.zoomAt(this.valY(my), k, 'y');
+      else this.zoomAt(this.valX(mx), k, 'x');
+      this.draw();
     }, { passive: false });
   }
 }
@@ -407,12 +539,12 @@ function makePlot(id, opts) {
 
 /* ============================ 状态 ============================ */
 const S = {
-  files: [], byId: {}, cur: null, ch: 'DE', fs: 12000,
+  files: [], byId: {}, bearings: null, cur: null, ch: 'DE', fs: 12000,
   start: 0, winN: 4096,
   band: { lo: 2000, hi: 4000 }, order: 4,
   db: false,
   wave: null, spec: null, env: null, ov: null,
-  specView: null, envView: null,
+  scope: 'win', envBaseFull: false,
   faults: { fr: 30, BPFO: 107, BPFI: 162, BSF: 70, FTF: 12 },
   reqSeq: 0,
 };
@@ -436,14 +568,13 @@ function renderWave() {
     series = [{ kind: 'mm', x: xs, ymin, ymax, color: '#4ea8ff', width: 1 }];
   }
   plotWave.series = series;
-  plotWave.xr = [d.start / fs, (d.start + d.count) / fs];
   let lo = Infinity, hi = -Infinity;
   for (const s of series) {
     if (s.kind === 'mm') { for (const v of s.ymin) lo = Math.min(lo, v); for (const v of s.ymax) hi = Math.max(hi, v); }
     else { for (const v of s.y) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
   }
   const m = Math.max(Math.abs(lo), Math.abs(hi)) * 1.12 || 1;
-  plotWave.yr = [-m, m];
+  plotWave.setBase([d.start / fs, (d.start + d.count) / fs], [-m, m]);
   plotWave.draw();
   mini.start = d.start; mini.n = d.count; mini.total = d.total; mini.draw();
 }
@@ -451,14 +582,14 @@ function renderWave() {
 function renderSpec() {
   const d = S.spec; if (!d) return;
   const f = b64f32(d.f), a = b64f32(d.a);
-  if (!S.specView) S.specView = [0, Math.max(...f)];
   const amax = Math.max(...a) || 1;
   let y = a;
   if (S.db) { y = new Float32Array(a.length); for (let i = 0; i < a.length; i++) y[i] = Math.max(-90, 20 * Math.log10((a[i] + 1e-12) / amax)); }
-  plotSpec.xr = S.specView;
   plotSpec.series = [{ kind: 'line', x: f, y, color: '#a78bfa', width: 1 }];
-  plotSpec.yr = S.db ? [-90, 4] : [0, amax * 1.12];
   plotSpec.o.yfmt = S.db ? fmtDb : (v) => fmtNum(v, 2);
+  const df = f.length > 1 ? f[1] - f[0] : 0;
+  plotSpec.o.xlabel = `频率 (Hz) · Δf ${df >= 1 ? df.toFixed(1) : df.toFixed(2)} Hz`;
+  plotSpec.setBase([0, Math.max(...f)], S.db ? [-90, 4] : [0, amax * 1.12]);
   plotSpec.band = { lo: S.band.lo, hi: S.band.hi };
   plotSpec.draw();
 }
@@ -472,8 +603,7 @@ function renderEnv() {
   for (const v of env) hi = Math.max(hi, v);
   const plot = [{ kind: 'line', x: xs, y: env, color: '#fbbf24', width: 1.1, fill: 'rgba(251,191,36,.20)' }];
   plotEnv.series = plot;
-  plotEnv.xr = [d.start / fs, (d.start + d.count) / fs];
-  plotEnv.yr = [0, hi * 1.18 || 1];
+  plotEnv.setBase([d.start / fs, (d.start + d.count) / fs], [0, hi * 1.18 || 1]);
   plotEnv.draw();
   $('#envBandTag').textContent = `${khz(d.band.flo)}–${khz(d.band.fhi)} · ${d.band.order} 阶`;
 }
@@ -482,14 +612,14 @@ function renderEnvSpec() {
   const d = S.env; if (!d) return;
   const f = b64f32(d.envspec.f), a = b64f32(d.envspec.a);
   const ny = d.fs / 2;
-  if (!S.envView) S.envView = [0, Math.min(1000, ny)];
   const amax = Math.max(...a) || 1;
   let y = a;
   if (S.db) { y = new Float32Array(a.length); for (let i = 0; i < a.length; i++) y[i] = Math.max(-90, 20 * Math.log10((a[i] + 1e-12) / amax)); }
-  plotEnvSpec.xr = S.envView;
   plotEnvSpec.series = [{ kind: 'line', x: f, y, color: '#fb7185', width: 1.15 }];
-  plotEnvSpec.yr = S.db ? [-90, 4] : [0, amax * 1.15];
+  plotEnvSpec.setBase([0, S.envBaseFull ? ny : Math.min(1000, ny)], S.db ? [-90, 4] : [0, amax * 1.15]);
   plotEnvSpec.o.yfmt = S.db ? fmtDb : (v) => fmtNum(v, 3);
+  const edf = f.length > 1 ? f[1] - f[0] : 0;
+  plotEnvSpec.o.xlabel = `频率 (Hz) · Δf ${edf >= 1 ? edf.toFixed(1) : edf.toFixed(2)} Hz`;
 
   // 故障频率标注：按族分行，避免文字重叠
   const fams = ['FTF', 'BSF', 'BPFO', 'BPFI'];
@@ -538,6 +668,8 @@ function renderStats() {
   ];
   $('#statBox').innerHTML = cards.map(([k, v, u]) =>
     `<div class="stat"><span>${k}</span><b>${v}<em>${u}</em></b></div>`).join('');
+  const t = $('#statTitle');
+  if (t) t.textContent = (S.spec && S.spec.scope === 'window') ? '当前窗口指标' : '全记录指标';
 }
 
 function renderFaultTable() {
@@ -565,7 +697,61 @@ function renderFaultTable() {
   html += '</tbody>';
   $('#faultTable').innerHTML = html;
 
+  const b = (S.bearings || {})[S.ch] || (S.bearings || {}).DE;
+  if (b && $('#faultNote')) {
+    const ratio = (b.d / b.D).toFixed(4);
+    const at = S.ch === 'BA' ? '基座测点，按驱动端轴承几何' : (CH_CN[S.ch] || S.ch).replace('加速度', '');
+    $('#faultNote').innerHTML =
+      `${b.model} · ${b.n} 珠 · d/D ${ratio} · ${at}` +
+      `（型号不在 .mat 里，见「参数从哪来」）`;
+  }
+
   function FAM_CN(f) { return { FTF: '保持架', BSF: '滚动体', BPFO: '外圈', BPFI: '内圈' }[f]; }
+}
+
+/* 参数来源：把界面上的每个数字追到出处，避免「凭空出现」 */
+function renderProv() {
+  const m = S.cur; if (!m) return;
+  const b = (S.bearings || {})[S.ch === 'BA' ? 'DE' : S.ch] || (S.bearings || {}).DE;
+  const rows = [];
+
+  rows.push(['转速',
+    `${m.rpm.toFixed(1)} rpm · fr ${(m.rpm / 60).toFixed(2)} Hz`,
+    m.rpm_var ? `读自 mat 变量 <code>${m.rpm_var}</code>（文件内本就有，不是我猜的）`
+              : '文件内无 RPM 字段，按 0 hp 标称 1797 rpm 兜底']);
+
+  // 用频谱里实测的 1× 峰反证采样率：fs 错一倍，1× 也会错一倍
+  let chk = '';
+  const fr = m.rpm / 60;
+  if (S.spec && S.spec.f && S.spec.fs === S.fs) {
+    const f = b64f32(S.spec.f), a = b64f32(S.spec.a);
+    let best = -1, bi = -1;
+    for (let i = 0; i < f.length; i++) {
+      if (f[i] >= fr * 0.85 && f[i] <= fr * 1.15 && a[i] > best) { best = a[i]; bi = i; }
+    }
+    if (bi >= 0) {
+      const dev = Math.abs(f[bi] - fr) / fr * 100;
+      chk = `<br>自检：谱中 1× 峰 <b>${f[bi].toFixed(1)} Hz</b> vs 转频 ${fr.toFixed(2)} Hz`
+        + `（差 ${dev.toFixed(1)}%）→ ${dev < 4 ? '采样率取值可信' : '偏差偏大，请核对采样率'}`;
+    }
+  }
+  const fsSrc = (m.fs_src || '').replace(/；mat 内无采样率字段.*$/, '');
+  rows.push(['采样率',
+    `${S.fs / 1000} kHz · ${(m.n / S.fs).toFixed(2)} s`,
+    `${fsSrc}<br>mat 内<b>没有</b> fs 字段，按记录长度反推，顶部可手动改${chk}`]);
+
+  if (b) {
+    rows.push(['轴承',
+      `${b.model}`,
+      `${b.n} 颗滚珠 · d ${b.d}" / D ${b.D}" · d/D ${(b.d / b.D).toFixed(4)}` +
+      `<br>不在 .mat 里，硬编码于 <code>server.py → BEARINGS</code>，取自 ${b.src}` +
+      (S.ch === 'BA' ? '（基座测点无独立轴承，按驱动端型号算）' : '') +
+      `<br>故障频率＝上述转速＋这组几何按标准公式现场算`]);
+  }
+
+  $('#provBox').innerHTML = rows.map(([k, v, s]) =>
+    `<div class="prow"><span class="pk">${k}</span><span class="pv">${v}</span><span class="ps">${s}</span></div>`
+  ).join('');
 }
 
 function renderConclusion() {
@@ -583,6 +769,10 @@ function renderConclusion() {
       : '基线里出现较强成分，多半是残余不平衡或电磁干扰，可当作噪声底参考。';
   } else if (fileFam === dom) {
     verdict = `与标注「${meta.family_cn}」一致 ✓ 这正是 CNN 该抓住的那根谱线。`;
+  } else if (meta.family === 'B') {
+    verdict = `与标注「滚动体故障」不一致：滚珠缺陷的包络能量常被内/外圈调制掩盖，`
+      + `主导族落在 ${FNAME[dom] || dom} 是这类样本的常态，不一定是频带选错了 —— `
+      + `B 类在 CNN 里最容易和其他类混，原因就在这。`;
   } else {
     verdict = `与标注「${meta.family_cn}」不一致，说明这个频带没凸显真实故障特征，换个频带再看。`;
   }
@@ -602,38 +792,52 @@ function renderMeta() {
     <dt>类别号</dt><dd>${m.class_id == null ? '未纳入 10 分类' : 'class ' + m.class_id}</dd>
     <dt>转速</dt><dd>${m.rpm.toFixed(0)} rpm · fr ${(m.rpm / 60).toFixed(2)} Hz</dd>
     <dt>采样</dt><dd>${(S.fs / 1000).toFixed(0)} kHz · ${m.n.toLocaleString()} 点 · ${dur.toFixed(2)} s</dd>
-    <dt>通道</dt><dd>${S.ch} 驱动端加速度</dd>`;
+    <dt>通道</dt><dd>${S.ch} ${CH_CN[S.ch] || ''}</dd>`;
   const fam = FAM[m.family] || FAM.N;
   const cb = $('#classBadge');
   cb.className = 'badge ' + fam.cls;
   cb.textContent = (m.class_id == null ? '未分类' : `类别 ${m.class_id}`) + ' · ' + m.label;
   $('#rpmBadge').textContent = `${m.rpm.toFixed(0)} rpm · fr ${(m.rpm / 60).toFixed(2)} Hz`;
+  renderProv();
 }
 
 /* ============================ 数据加载 ============================ */
+/* 幅值谱 / 包络谱是否只算当前窗口 —— 决定 CNN 眼里那一段的真实频谱 */
+function spectrumParams() {
+  const p = { id: S.cur.id, ch: S.ch, fs: S.fs };
+  if (S.scope === 'win') { p.start = S.start; p.n = S.winN; }
+  return p;
+}
+function envelopeParams() {
+  return {
+    id: S.cur.id, ch: S.ch, fs: S.fs, flo: S.band.lo, fhi: S.band.hi,
+    order: S.order, start: S.start, n: S.winN, follow: S.scope === 'win' ? 1 : 0,
+  };
+}
+
 async function loadAll(opts = {}) {
   const seq = ++S.reqSeq;
   const id = S.cur.id;
   const fs = S.fs;
   try {
-    const [ov, spec, wave] = await Promise.all([
+    const [ov, wave0] = await Promise.all([
       api('/api/overview', { id, ch: S.ch, fs }),
-      api('/api/spectrum', { id, ch: S.ch, fs }),
       api('/api/wave', { id, ch: S.ch, fs, start: S.start, n: S.winN }),
     ]);
     if (seq !== S.reqSeq) return;
-    S.ov = ov; S.spec = spec; S.wave = wave;
+    S.ov = ov;
 
     // 视窗越界修正
-    const total = wave.total;
+    const total = wave0.total;
     if (S.start > total - 64) S.start = Math.max(0, total - S.winN);
-    if (wave.start !== S.start) {
-      S.wave = await api('/api/wave', { id, ch: S.ch, fs, start: S.start, n: S.winN });
+    let wave = wave0;
+    if (wave0.start !== S.start) {
+      wave = await api('/api/wave', { id, ch: S.ch, fs, start: S.start, n: S.winN });
+      if (seq !== S.reqSeq) return;
     }
+    const spec = await api('/api/spectrum', spectrumParams());
     if (seq !== S.reqSeq) return;
-
-    S.specView = [0, Math.max(...b64f32(S.spec.f))];
-    S.envView = [0, Math.min(1000, fs / 2)];
+    S.spec = spec; S.wave = wave;
 
     mini.ov = ov.mode === 'minmax'
       ? { mode: 'minmax', ymin: b64f32(ov.ymin), ymax: b64f32(ov.ymax) }
@@ -651,12 +855,8 @@ async function loadAll(opts = {}) {
 }
 
 async function loadEnvelope(seq = S.reqSeq) {
-  const id = S.cur.id;
   try {
-    const d = await api('/api/envelope', {
-      id, ch: S.ch, fs: S.fs, flo: S.band.lo, fhi: S.band.hi,
-      order: S.order, start: S.start, n: S.winN,
-    });
+    const d = await api('/api/envelope', envelopeParams());
     if (seq !== S.reqSeq) return;
     S.env = d;
     S.faults = d.faults;
@@ -673,20 +873,35 @@ async function loadEnvelope(seq = S.reqSeq) {
 
 async function loadWindow() {
   const seq = ++S.reqSeq;
-  const id = S.cur.id;
   try {
-    const [wave, env] = await Promise.all([
-      api('/api/wave', { id, ch: S.ch, fs: S.fs, start: S.start, n: S.winN }),
-      api('/api/envelope', {
-        id, ch: S.ch, fs: S.fs, flo: S.band.lo, fhi: S.band.hi,
-        order: S.order, start: S.start, n: S.winN,
-      }),
-    ]);
+    const jobs = [
+      api('/api/wave', { id: S.cur.id, ch: S.ch, fs: S.fs, start: S.start, n: S.winN }),
+      api('/api/envelope', envelopeParams()),
+    ];
+    if (S.scope === 'win') jobs.push(api('/api/spectrum', spectrumParams()));
+    const res = await Promise.all(jobs);
     if (seq !== S.reqSeq) return;
+    const [wave, env, spec] = res;
     S.wave = wave; S.env = env; S.faults = env.faults;
+    if (spec) S.spec = spec;
     mini.start = wave.start; mini.n = wave.count; mini.draw();
-    renderWave(); renderEnv();
+    renderWave();
+    if (spec) renderSpec();
+    renderEnv(); renderEnvSpec(); renderFaultTable(); renderConclusion(); renderStats();
+    renderProv();
+    $('#envBandTag').textContent = `${khz(env.band.flo)}–${khz(env.band.fhi)} · ${env.band.order} 阶`;
   } catch (err) { toast('平移失败：' + err.message, 3000); }
+}
+
+async function refreshSpectrum() {
+  if (!S.cur) return;
+  const seq = ++S.reqSeq;
+  try {
+    const spec = await api('/api/spectrum', spectrumParams());
+    if (seq !== S.reqSeq) return;
+    S.spec = spec;
+    renderSpec(); renderStats(); renderProv();
+  } catch (err) { toast('频谱计算失败：' + err.message, 3000); }
 }
 
 async function applyBand(lo, hi, order) {
@@ -728,9 +943,9 @@ async function selectFile(id) {
   if (!meta) return;
   S.cur = meta;
   S.fs = meta.fs;
+  $('#fileSel').value = id;
   $('#fsSel').value = String(meta.fs);
   S.start = 0;
-  S.specView = null; S.envView = null;
   buildChannelSelect();
   buildWinSelect();
   renderMeta();
@@ -774,7 +989,6 @@ function initEvents() {
   $('#chSel').addEventListener('change', (e) => { S.ch = e.target.value; S.start = 0; loadAll(); });
   $('#fsSel').addEventListener('change', (e) => {
     S.fs = +e.target.value; S.start = 0;
-    S.specView = null; S.envView = null;
     buildWinSelect(); loadAll();
   });
   $('#winSel').addEventListener('change', (e) => {
@@ -806,17 +1020,36 @@ function initEvents() {
   $('#btnDb').addEventListener('click', () => {
     S.db = !S.db;
     $('#btnDb').classList.toggle('on', S.db);
+    // 线性 → dB 后纵轴量纲完全变了，纵轴缩放必须复位
+    plotSpec.zoomY = [0, 1]; plotEnvSpec.zoomY = [0, 1];
     renderSpec(); renderEnvSpec();
   });
-  $('#btnFull').addEventListener('click', () => {
-    S.specView = [0, Math.max(...b64f32(S.spec.f))];
-    renderSpec();
-  });
+  $('#btnFull').addEventListener('click', () => plotSpec.resetZoom());
   $('#btnEnvFull').addEventListener('click', () => {
-    const full = S.envView && S.envView[1] > 1200;
-    S.envView = full ? [0, Math.min(1000, S.fs / 2)] : [0, S.fs / 2];
-    $('#btnEnvFull').textContent = full ? '0–1 kHz' : '全频段';
+    S.envBaseFull = !S.envBaseFull;
+    $('#btnEnvFull').textContent = S.envBaseFull ? '0–1 kHz' : '全频段';
+    $('#btnEnvFull').classList.toggle('on', S.envBaseFull);
+    plotEnvSpec.zoomX = [0, 1];
     renderEnvSpec();
+  });
+
+  // 频谱范围：跟随当前窗口 / 整段记录
+  document.querySelectorAll('#segScope button').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (S.scope === b.dataset.scope) return;
+      S.scope = b.dataset.scope;
+      document.querySelectorAll('#segScope button').forEach((x) => x.classList.toggle('on', x === b));
+      await refreshSpectrum();
+      await loadEnvelope();
+    });
+  });
+
+  // 各图右上角的复位按钮
+  document.querySelectorAll('[data-reset]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const p = { cvWave: plotWave, cvSpec: plotSpec, cvEnv: plotEnv, cvEnvSpec: plotEnvSpec }[b.dataset.reset];
+      p && p.resetZoom();
+    });
   });
 
   document.querySelectorAll('[data-png]').forEach((b) => {
@@ -898,6 +1131,7 @@ async function openCompare() {
 async function boot() {
   plotWave = makePlot('cvWave', {
     xlabel: '时间 (s)', ylabel: '加速度 (g)',
+    xunit: ' s', yunit: ' g',
     xfmt: (v) => v.toFixed(3),
     yfmt: (v) => fmtNum(v, 2),
     hoverFmt: (v, p) => {
@@ -909,6 +1143,7 @@ async function boot() {
   });
   plotSpec = makePlot('cvSpec', {
     xlabel: '频率 (Hz)', ylabel: '幅值 (g)',
+    xunit: ' Hz', yunit: ' g',
     selectable: true,
     xfmt: fmtHz,
     hoverFmt: (v, p) => {
@@ -917,19 +1152,10 @@ async function boot() {
       return `${v.toFixed(1)} Hz · ${S.db ? val.toFixed(1) + ' dB' : fmtNum(val, 3) + ' g'}`;
     },
     onBand: (lo, hi) => { applyBand(lo, hi); },
-    onWheel: (anchor, k) => {
-      if (!S.spec || !S.specView) return;
-      const [lo, hi] = S.specView;
-      const span = hi - lo, ny = Math.max(...b64f32(S.spec.f));
-      let nlo = anchor - (anchor - lo) * k, nhi = anchor + (hi - anchor) * k;
-      nlo = Math.max(0, nlo); nhi = Math.min(ny, nhi);
-      if (nhi - nlo < 20) return;
-      S.specView = [nlo, nhi];
-      renderSpec();
-    },
   });
   plotEnv = makePlot('cvEnv', {
     xlabel: '时间 (s)', ylabel: '包络 (g)',
+    xunit: ' s', yunit: ' g',
     xfmt: (v) => v.toFixed(3),
     yfmt: (v) => fmtNum(v, 3),
     hoverFmt: (v, p) => {
@@ -940,17 +1166,8 @@ async function boot() {
   });
   plotEnvSpec = makePlot('cvEnvSpec', {
     xlabel: '频率 (Hz)', ylabel: '幅值 (g)',
+    xunit: ' Hz', yunit: ' g',
     xfmt: fmtHz,
-    onWheel: (anchor, k) => {
-      if (!S.env) return;
-      const [lo, hi] = S.envView || [0, 1000];
-      const ny = S.fs / 2;
-      let nlo = anchor - (anchor - lo) * k, nhi = anchor + (hi - anchor) * k;
-      nlo = Math.max(0, nlo); nhi = Math.min(ny, nhi);
-      if (nhi - nlo < 1.5) return;
-      S.envView = [nlo, nhi];
-      renderEnvSpec();
-    },
   });
 
   mini = new MiniMap('cvMini', (start) => {
@@ -963,6 +1180,7 @@ async function boot() {
   try {
     const d = await api('/api/files');
     S.files = d.files;
+    S.bearings = d.bearings || null;
     S.byId = Object.fromEntries(d.files.map((f) => [f.id, f]));
     buildFileSelect();
     initEvents();

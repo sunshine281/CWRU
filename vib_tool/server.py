@@ -32,8 +32,19 @@ ROOT = os.path.dirname(HERE)
 DATA_DIR = os.path.join(ROOT, "CWRU")
 STATIC_DIR = os.path.join(HERE, "static")
 
-# 驱动端轴承 SKF 6205-2RS JEM 几何参数（英寸）
-GEOM = {"n": 9, "d": 0.3126, "D": 1.537}
+# ---------------------------------------------------------------------------
+# 轴承几何参数：mat 文件里没有这两个型号，来自 CWRU 轴承数据中心官方说明
+#   - 驱动端 DE：SKF 6205-2RS JEM，9 颗滚珠，d=0.3126" D=1.537"，d/D≈0.2034
+#   - 风扇端 FE：SKF 6203-2RS JEM，8 颗滚珠，d=0.2656" D=1.122"，d/D≈0.2367
+# 尺寸单位英寸，d=滚珠直径，D=节圆直径；接触角按 0° 处理（CWRU 实验台标准）。
+# ---------------------------------------------------------------------------
+BEARINGS = {
+    "DE": {"model": "SKF 6205-2RS JEM", "n": 9, "d": 0.3126, "D": 1.537,
+           "src": "CWRU 官方说明 · 驱动端轴承"},
+    "FE": {"model": "SKF 6203-2RS JEM", "n": 8, "d": 0.2656, "D": 1.122,
+           "src": "CWRU 官方说明 · 风扇端轴承"},
+}
+GEOM = BEARINGS["DE"]
 
 # 与 app.py 的 FILE_MAP 对齐的 10 分类编号
 CLASS_ID = {
@@ -60,8 +71,18 @@ def parse_meta(path):
     if tag.lower().startswith("normal"):
         family, size, name_cn = "N", 0.0, "正常基线"
     else:
-        family = tag[:2].upper()
-        size = int(tag[2:]) / 1000.0
+        # 前缀可能是两位（IR / OR）也可能是一位（B 滚动体）
+        # 注意不能直接取 tag[:2]：B007 会被切成 "B0"
+        if tag[:2].upper() in ("IR", "OR"):
+            family, num = tag[:2].upper(), tag[2:]
+        elif tag[:1].upper() in FAMILY_CN:
+            family, num = tag[:1].upper(), tag[1:]
+        else:
+            family, num = "?", ""
+        try:
+            size = int(num) / 1000.0
+        except ValueError:
+            size = 0.0
         name_cn = f"{FAMILY_CN.get(family, family)}故障"
 
     return {
@@ -86,7 +107,7 @@ def build_index():
             continue
         meta = parse_meta(os.path.join(DATA_DIR, path))
         mat = sio.loadmat(os.path.join(DATA_DIR, path))
-        chans, rpm = {}, None
+        chans, rpm, rpm_var = {}, None, None
         for k, v in mat.items():
             if k.startswith("__"):
                 continue
@@ -97,6 +118,7 @@ def build_index():
             elif k.endswith("_BA_time"):
                 chans["BA"] = k
             elif "RPM" in k:
+                rpm_var = k
                 try:
                     rpm = float(np.asarray(v).squeeze())
                 except Exception:
@@ -104,15 +126,25 @@ def build_index():
         if "DE" not in chans:            # 只保留有驱动端通道的文件
             continue
         n = int(np.asarray(mat[chans["DE"]]).squeeze().shape[0])
-        # 采样率推断：CWRU 12k 集每档 10 s；正常基线 97 号文件是 48 kHz 的 5 s 记录
-        fs = 48000 if n > 200000 else 12000
+        # 采样率：mat 里没有 fs 字段，只能按 CWRU 的两种记录规格反推
+        #   12k 档：每段约 10 s（≈121k 点）
+        #   48k 档：正常基线 97/98/99 号文件，约 5 s（≈244k 点）
+        if n > 200000:
+            fs = 48000
+            fs_src = f"{n:,} 点 ÷ 48 kHz = {n / 48000:.2f} s（CWRU 48k 档正常基线）"
+        else:
+            fs = 12000
+            fs_src = f"{n:,} 点 ÷ 12 kHz = {n / 12000:.2f} s（CWRU 12k 档 10 s 记录）"
         meta.update({
             "path": os.path.join(DATA_DIR, path),
             "channels": {k: v for k, v in chans.items()},
             "n": n,
             "fs": fs,
+            "fs_src": fs_src + "；mat 内无采样率字段，按记录长度推断",
             "rpm": rpm if rpm else 1797.0,
-            "rpm_src": "文件内 RPM 字段" if rpm else "文件无 RPM，按 0 hp 标称 1797 rpm",
+            "rpm_var": rpm_var,
+            "rpm_src": (f"mat 变量 {rpm_var}" if rpm
+                        else "文件内无 RPM 字段，按 0 hp 标称 1797 rpm 兜底"),
         })
         meta.pop("path", None)
         meta["_path"] = os.path.join(DATA_DIR, path)
@@ -183,16 +215,23 @@ def band_envelope(x, fs, flo, fhi, order=4):
     return bp, np.abs(hilbert(bp)), flo, fhi
 
 
-def fault_freqs(rpm):
+def bearing_of(ch):
+    return BEARINGS.get(ch, BEARINGS["DE"])
+
+
+def fault_freqs(rpm, ch="DE"):
+    """按通道对应的轴承几何推算故障特征频率（Hz）。"""
+    b = bearing_of(ch)
     fr = rpm / 60.0
-    r = GEOM["d"] / GEOM["D"]
-    n = GEOM["n"]
+    r = b["d"] / b["D"]
+    n = b["n"]
     return {
         "fr": fr,
         "FTF": 0.5 * fr * (1 - r),
         "BSF": 0.5 * fr * (r ** -1) * (1 - r * r),
         "BPFO": 0.5 * n * fr * (1 - r),
         "BPFI": 0.5 * n * fr * (1 + r),
+        "model": b["model"],
     }
 
 
@@ -236,12 +275,16 @@ def series_payload(y, max_points=4000):
     return {"mode": "minmax", "x": b64(centers), "ymin": b64(mins), "ymax": b64(maxs)}
 
 
-def get_spectrum(fid, ch, fs):
-    key = (fid, ch, fs)
+def get_spectrum(fid, ch, fs, start=0, count=None):
+    """start/count 给定时只算这一段（跟随当前窗口），否则算整段记录。"""
+    key = (fid, ch, fs, start, count)
     if key not in _SPEC_CACHE:
         x = get_signal(fid, ch)
+        seg = x[start:start + count] if count else x[start:]
         nperseg = int(round(fs / 2.0))
-        f, a = avg_amp_spectrum(x, fs, nperseg)
+        f, a = avg_amp_spectrum(seg, fs, nperseg)
+        if len(_SPEC_CACHE) > 32:
+            _SPEC_CACHE.clear()
         _SPEC_CACHE[key] = (f, a)
     return _SPEC_CACHE[key]
 
@@ -259,9 +302,9 @@ def get_envelope(fid, ch, fs, flo, fhi, order=4):
     return _ENV_CACHE[key]
 
 
-def harmonics_table(rpm, ef, ea, env_rms):
+def harmonics_table(rpm, ef, ea, env_rms, ch="DE"):
     """在理论故障频率处取包络谱峰值，判断哪一族故障特征最突出。"""
-    fr = fault_freqs(rpm)
+    fr = fault_freqs(rpm, ch)
     rows, best = [], {}
     for fam in ("FTF", "BSF", "BPFO", "BPFI"):
         base = fr[fam]
@@ -308,12 +351,14 @@ def api_files():
         out.append({
             k: meta[k] for k in
             ("id", "name", "file", "family", "family_cn", "size", "load",
-             "class_id", "label", "n", "fs", "rpm", "rpm_src", "channels")
+             "class_id", "label", "n", "fs", "fs_src", "rpm", "rpm_var",
+             "rpm_src", "channels")
         })
     out.sort(key=lambda m: (m["class_id"] is None, m["class_id"] or 0, m["name"]))
     return jsonify({
         "files": out,
         "geom": GEOM,
+        "bearings": BEARINGS,
         "data_dir": DATA_DIR,
         "fault_freqs": fault_freqs(1797.0),
     })
@@ -355,8 +400,20 @@ def api_spectrum():
     ch = request.args.get("ch", "DE")
     meta = get_meta(fid)
     fs = int(request.args.get("fs", meta["fs"]))
-    f, a = get_spectrum(fid, ch, fs)
     x = get_signal(fid, ch)
+
+    # 带 start/n 时只算当前窗口那一段，让幅值谱随视窗变化
+    start = request.args.get("start", type=int)
+    n = request.args.get("n", type=int)
+    if start is None:
+        start, count, scope = 0, len(x), "all"
+    else:
+        start = max(0, min(int(start), len(x) - 64))
+        count = int(n) if n else len(x) - start
+        count = max(64, min(len(x) - start, count))
+        scope = "window"
+    seg = x[start:start + count]
+    f, a = get_spectrum(fid, ch, fs, start, count if scope == "window" else None)
 
     # 挑出显著谱峰，供“一键跳到共振带”使用
     order = np.argsort(a[1:])[::-1][:400] + 1
@@ -369,8 +426,9 @@ def api_spectrum():
 
     return jsonify({
         "f": b64(f), "a": b64(a), "fs": fs, "n": int(len(x)),
-        "peaks": picked, "stats": stats_of(x),
-        "faults": fault_freqs(meta["rpm"]),
+        "scope": scope, "start": start, "count": int(count),
+        "peaks": picked, "stats": stats_of(seg),
+        "faults": fault_freqs(meta["rpm"], ch),
     })
 
 
@@ -384,26 +442,37 @@ def api_envelope():
     fhi = float(request.args.get("fhi", 4000))
     order = int(request.args.get("order", 4))
     start = max(0, int(request.args.get("start", 0)))
-    n = min(len(get_signal(fid, ch)) - start, int(request.args.get("n", 4096)))
-
-    bp, env, ef, ea, flo2, fhi2 = get_envelope(fid, ch, fs, flo, fhi, order)
-    env_stats = stats_of(env)
+    follow = request.args.get("follow", "1") != "0"
     x = get_signal(fid, ch)
-    raw_rms = float(np.sqrt(np.mean(x ** 2)))
+    n = max(64, min(len(x) - start, int(request.args.get("n", 4096))))
 
-    rows, scores, dominant = harmonics_table(meta["rpm"], ef, ea, env_stats["rms"])
+    bp, env, ef_full, ea_full, flo2, fhi2 = get_envelope(fid, ch, fs, flo, fhi, order)
     env_seg = env[start:start + n]
     band_seg = bp[start:start + n]
+
+    if follow:
+        # 包络谱 / 指标都按当前窗口算，和上面画的包络波形对得上
+        ef, ea = avg_amp_spectrum(env_seg, fs, int(round(fs / 4.0)))
+        env_stats = stats_of(env_seg)
+        raw_rms = float(np.sqrt(np.mean(x[start:start + n] ** 2)))
+        scope = "window"
+    else:
+        ef, ea = ef_full, ea_full
+        env_stats = stats_of(env)
+        raw_rms = float(np.sqrt(np.mean(x ** 2)))
+        scope = "all"
+
+    rows, scores, dominant = harmonics_table(meta["rpm"], ef, ea, env_stats["rms"], ch)
 
     return jsonify({
         "band": {"flo": flo2, "fhi": fhi2, "order": order},
         "env": series_payload(env_seg, 4000),
         "bp": series_payload(band_seg, 1200),
-        "start": start, "count": int(n), "fs": fs,
+        "start": start, "count": int(n), "fs": fs, "scope": scope,
         "env_stats": env_stats,
         "raw_rms": raw_rms,
         "envspec": {"f": b64(ef), "a": b64(ea)},
-        "faults": fault_freqs(meta["rpm"]),
+        "faults": fault_freqs(meta["rpm"], ch),
         "harmonics": rows, "family_scores": scores, "dominant": dominant,
     })
 
@@ -458,7 +527,7 @@ def api_compare():
             _, env, ef, ea, lo, hi = get_envelope(meta["id"], ch, fs, flo, fhi, order)
             st_env = stats_of(env)
             st_raw = stats_of(x)
-            hrows, scores, dom = harmonics_table(meta["rpm"], ef, ea, st_env["rms"])
+            hrows, scores, dom = harmonics_table(meta["rpm"], ef, ea, st_env["rms"], ch)
             at1 = {r["family"]: r for r in hrows if r["k"] == 1}
             rows.append({
                 "id": meta["id"], "label": meta["label"], "family": meta["family"],
