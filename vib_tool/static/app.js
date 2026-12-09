@@ -15,6 +15,7 @@ const FNAME = { FTF: 'FTF 保持架', BSF: 'BSF 滚动体', BPFO: 'BPFO 外圈',
 const CH_CN = { DE: '驱动端加速度', FE: '风扇端加速度', BA: '基座加速度' };
 
 function b64f32(str) {
+  if (typeof str !== 'string') throw new Error('数据字段缺失（期望 base64 字符串，实得 ' + typeof str + '）');
   const bin = atob(str), n = bin.length, u8 = new Uint8Array(n);
   for (let i = 0; i < n; i++) u8[i] = bin.charCodeAt(i);
   return new Float32Array(u8.buffer);
@@ -67,7 +68,7 @@ class Plot {
       ml: 54, mr: 16, mt: 14, mb: 30,
       xfmt: fmtHz, yfmt: (v) => fmtNum(v, 2),
       xlabel: '', ylabel: '', empty: '加载中…',
-      selectable: false, onBand: null, onWheel: null,
+      selectable: false, onBand: null, onWheel: null, onZoomX: null,
       hoverFmt: null, zeroBase: false, xunit: '', yunit: '',
     }, opts);
     this.series = []; this.markers = []; this.band = null; this.hover = null;
@@ -111,10 +112,12 @@ class Plot {
     if (n1 - n0 < 1e-4) return;
     if (axis === 'y') this.zoomY = [n0, n1]; else this.zoomX = [n0, n1];
     this.applyView();
+    if (axis === 'x' && this.o.onZoomX) this.o.onZoomX(this);
   }
   resetZoom() {
     this.zoomX = [0, 1]; this.zoomY = [0, 1];
     this.applyView(); this.draw();
+    if (this.o.onZoomX) this.o.onZoomX(this);
   }
   valueAt(v) {
     const s = this.series[0];
@@ -552,27 +555,64 @@ const S = {
 let plotWave, plotSpec, plotEnv, plotEnvSpec, mini;
 
 /* ============================ 渲染 ============================ */
+/* payload → 曲线（放大补取时复用）；x 用绝对秒，start 为该段首点的绝对采样号 */
+function waveSeriesOf(p, start, fs) {
+  if (p.mode === 'raw') {
+    const y = b64f32(p.y), xi = b64f32(p.x);
+    const xs = new Float32Array(y.length);
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < y.length; i++) {
+      xs[i] = (start + xi[i]) / fs;
+      if (y[i] < lo) lo = y[i];
+      if (y[i] > hi) hi = y[i];
+    }
+    return { series: [{ kind: 'line', x: xs, y, color: '#4ea8ff', width: 1.1 }], lo, hi };
+  }
+  const xc = b64f32(p.x), ymin = b64f32(p.ymin), ymax = b64f32(p.ymax);
+  const xs = new Float32Array(xc.length);
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < xc.length; i++) {
+    xs[i] = (start + xc[i]) / fs;
+    if (ymin[i] < lo) lo = ymin[i];
+    if (ymax[i] > hi) hi = ymax[i];
+  }
+  return { series: [{ kind: 'mm', x: xs, ymin, ymax, color: '#4ea8ff', width: 1 }], lo, hi };
+}
+function envSeriesOf(p, start, fs, maxPts = 0) {
+  let X, Y, hi = 0;
+  if (p.mode === 'raw') {
+    const env = b64f32(p.y), xi = b64f32(p.x);
+    X = new Float32Array(env.length);
+    for (let i = 0; i < env.length; i++) { X[i] = (start + xi[i]) / fs; if (env[i] > hi) hi = env[i]; }
+    Y = env;
+  } else {
+    // 包络恒非负：取每列最大值连成线；maxPts>0 时按画布宽度再合并，长窗口才不糊成色块
+    const xc = b64f32(p.x), ymax = b64f32(p.ymax);
+    X = new Float32Array(xc.length);
+    for (let i = 0; i < xc.length; i++) X[i] = (start + xc[i]) / fs;
+    Y = ymax;
+    for (const v of Y) if (v > hi) hi = v;
+    if (maxPts > 0 && Y.length > maxPts) {
+      const k = Math.ceil(Y.length / maxPts), m = Math.floor(Y.length / k);
+      const nx = new Float32Array(m), ny = new Float32Array(m);
+      for (let i = 0; i < m; i++) {
+        let v = -Infinity, sx = 0;
+        for (let j = 0; j < k; j++) { const t = Y[i * k + j]; if (t > v) v = t; sx += X[i * k + j]; }
+        ny[i] = v; nx[i] = sx / k;
+      }
+      X = nx; Y = ny;
+    }
+  }
+  return { series: [{ kind: 'line', x: X, y: Y, color: '#fbbf24', width: 1.1, fill: 'rgba(251,191,36,.18)' }], hi };
+}
+
 function renderWave() {
   const d = S.wave; if (!d) return;
+  stopDetail('wave');
   const fs = d.fs;
-  let xs, series;
-  if (d.mode === 'raw') {
-    const y = b64f32(d.y), xi = b64f32(d.x);
-    xs = new Float32Array(y.length);
-    for (let i = 0; i < y.length; i++) xs[i] = (d.start + xi[i]) / fs;
-    series = [{ kind: 'line', x: xs, y, color: '#4ea8ff', width: 1.1 }];
-  } else {
-    const xc = b64f32(d.x), ymin = b64f32(d.ymin), ymax = b64f32(d.ymax);
-    xs = new Float32Array(xc.length);
-    for (let i = 0; i < xc.length; i++) xs[i] = (d.start + xc[i]) / fs;
-    series = [{ kind: 'mm', x: xs, ymin, ymax, color: '#4ea8ff', width: 1 }];
-  }
+  const { series, lo, hi } = waveSeriesOf(d, d.start, fs);
   plotWave.series = series;
-  let lo = Infinity, hi = -Infinity;
-  for (const s of series) {
-    if (s.kind === 'mm') { for (const v of s.ymin) lo = Math.min(lo, v); for (const v of s.ymax) hi = Math.max(hi, v); }
-    else { for (const v of s.y) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
-  }
+  plotWave.srcRange = { start: d.start, n: d.count };
   const m = Math.max(Math.abs(lo), Math.abs(hi)) * 1.12 || 1;
   plotWave.setBase([d.start / fs, (d.start + d.count) / fs], [-m, m]);
   plotWave.draw();
@@ -596,16 +636,77 @@ function renderSpec() {
 
 function renderEnv() {
   const d = S.env; if (!d) return;
-  const env = b64f32(d.env.y), xi = b64f32(d.env.x), fs = d.fs;
-  const xs = new Float32Array(env.length);
-  for (let i = 0; i < env.length; i++) xs[i] = (d.start + xi[i]) / fs;
-  let hi = 0;
-  for (const v of env) hi = Math.max(hi, v);
-  const plot = [{ kind: 'line', x: xs, y: env, color: '#fbbf24', width: 1.1, fill: 'rgba(251,191,36,.20)' }];
-  plotEnv.series = plot;
+  stopDetail('env');
+  const fs = d.fs;
+  const maxPts = Math.max(240, Math.round((plotEnv.w || 500) * 1.5));
+  const { series, hi } = envSeriesOf(d.env, d.start, fs, maxPts);
+  plotEnv.series = series;
+  plotEnv.srcRange = { start: d.start, n: d.count };
   plotEnv.setBase([d.start / fs, (d.start + d.count) / fs], [0, hi * 1.18 || 1]);
   plotEnv.draw();
   $('#envBandTag').textContent = `${khz(d.band.flo)}–${khz(d.band.fhi)} · ${d.band.order} 阶`;
+}
+
+/* ===== 放大补点：视窗收窄到比当前降采样密度更细时，按视窗向后端取原始点 =====
+   raw 阈值 4800 点（与后端 series_payload 一致）；已取过的区间缓存，避免反复请求 */
+const DETAIL = {
+  wave: { seq: 0, timer: null, cache: null },
+  env:  { seq: 0, timer: null, cache: null },
+};
+function stopDetail(kind) {
+  clearTimeout(DETAIL[kind].timer);
+  DETAIL[kind].seq++;
+  DETAIL[kind].cache = null;
+}
+function ensureDetail(plot, kind) {
+  if (!S.cur || !plot.srcRange) return;
+  const fs = S.fs, total = S.cur.n;
+  const [x0, x1] = plot.xr;
+  const a = Math.max(0, Math.floor(x0 * fs)), b = Math.min(total, Math.ceil(x1 * fs));
+  const need = b - a;
+  if (need < 40) return;
+  const src = plot.srcRange;
+  // 视窗越出当前数据段（缩放复位 / 反向缩小）→ 回到窗口级降采样数据
+  if (a < src.start - 1 || b > src.start + src.n + 1) {
+    stopDetail(kind);
+    if (kind === 'wave' && S.wave) renderWave();
+    else if (kind === 'env' && S.env) renderEnv();
+    return;
+  }
+  // 视窗点数已经不小于当前段点数：没放大，或已有足够密度
+  if (need >= src.n * 0.92) return;
+  // 命中缓存（同一区间已取过原始点）
+  const c = DETAIL[kind].cache;
+  if (c && c.a === a && c.b === b) return;
+
+  const seq = ++DETAIL[kind].seq;
+  clearTimeout(DETAIL[kind].timer);
+  DETAIL[kind].timer = setTimeout(async () => {
+    if (seq !== DETAIL[kind].seq) return;
+    try {
+      let res;
+      if (kind === 'wave') {
+        res = await api('/api/wave', { id: S.cur.id, ch: S.ch, fs, start: a, n: need });
+      } else {
+        const d = await api('/api/envelope', { ...envelopeParams(), start: a, n: need, follow: 0 });
+        res = d.env;
+      }
+      if (seq !== DETAIL[kind].seq) return;
+      let out;
+      if (kind === 'wave') out = waveSeriesOf(res, a, fs);
+      else out = envSeriesOf(res, a, fs, 0);   // 放大后不再合并，保留每一个点
+      plot.series = out.series;
+      // 保持视窗不变（base 不动），只把纵轴范围按视窗数据收紧，细节才看得清
+      plot.srcRange = { start: a, n: need };
+      DETAIL[kind].cache = { a, b };
+      const yr = kind === 'wave'
+        ? [-Math.max(Math.abs(out.lo), Math.abs(out.hi)) * 1.12 || 1, Math.max(Math.abs(out.lo), Math.abs(out.hi)) * 1.12 || 1]
+        : [0, out.hi * 1.18 || 1];
+      plot.zoomY = [0, 1];
+      plot.setBase(plot.bxr, yr);   // x base 不变，y base 换成视窗范围
+      plot.draw();
+    } catch (err) { /* 取数失败就维持降采样视图，不打扰用户 */ }
+  }, 110);
 }
 
 function renderEnvSpec() {
@@ -890,6 +991,9 @@ async function loadWindow() {
     renderEnv(); renderEnvSpec(); renderFaultTable(); renderConclusion(); renderStats();
     renderProv();
     $('#envBandTag').textContent = `${khz(env.band.flo)}–${khz(env.band.fhi)} · ${env.band.order} 阶`;
+    // 若缩放视窗仍停在放大态，直接按新窗口补取细数据，避免停留在稀疏竖线
+    if (plotWave.zoomX[1] - plotWave.zoomX[0] < 0.92) ensureDetail(plotWave, 'wave');
+    if (plotEnv.zoomX[1] - plotEnv.zoomX[0] < 0.92) ensureDetail(plotEnv, 'env');
   } catch (err) { toast('平移失败：' + err.message, 3000); }
 }
 
@@ -1009,12 +1113,16 @@ function initEvents() {
   });
   $('#btnSuggest').addEventListener('click', async () => {
     if (!S.cur) return;
+    const mode = $('#suggestMode').value;
     $('#suggestNote').textContent = '正在扫描候选频带…';
     try {
-      const d = await api('/api/suggestband', { id: S.cur.id, ch: S.ch, fs: S.fs });
+      const d = await api('/api/suggestband', { id: S.cur.id, ch: S.ch, fs: S.fs, mode,
+                                                 start: S.start, n: S.winN });
       if (!d.best) return toast('未能给出建议频带');
       await applyBand(d.best.lo, d.best.hi);
-      $('#suggestNote').innerHTML = `建议 <b style="color:#b7dcff">${fmtHz(d.best.lo)}–${fmtHz(d.best.hi)} Hz</b>（中心 ${fmtHz(d.best.fc)} Hz，带通峭度 ${d.best.kurt.toFixed(2)}，越高冲击性越强）。已应用。`;
+      $('#suggestNote').innerHTML = mode === 'harmonic'
+        ? `建议 <b style="color:#b7dcff">${fmtHz(d.best.lo)}–${fmtHz(d.best.hi)} Hz</b>（基于当前窗口 ${S.start}–${S.start + d.n} 点；谐波突出度 ${d.best.hscore.toFixed(1)}×，主导 ${d.best.htype || '—'}；带通峭度 ${d.best.kurt.toFixed(2)}）。已应用。`
+        : `建议 <b style="color:#b7dcff">${fmtHz(d.best.lo)}–${fmtHz(d.best.hi)} Hz</b>（基于当前窗口 ${S.start}–${S.start + d.n} 点，带通峭度 ${d.best.kurt.toFixed(2)}，越高冲击性越强）。已应用。`;
     } catch (err) { toast('选带失败：' + err.message); }
   });
   $('#btnDb').addEventListener('click', () => {
@@ -1140,6 +1248,7 @@ async function boot() {
       const val = s.kind === 'mm' ? (s.ymin[i] + s.ymax[i]) / 2 : s.y[i];
       return `${v.toFixed(4)} s · ${fmtNum(val, 3)} g`;
     },
+    onZoomX: (p) => ensureDetail(p, 'wave'),
   });
   plotSpec = makePlot('cvSpec', {
     xlabel: '频率 (Hz)', ylabel: '幅值 (g)',
@@ -1161,8 +1270,10 @@ async function boot() {
     hoverFmt: (v, p) => {
       const s = p.series[0];
       const i = nearestIdx(s.x, v);
-      return `${v.toFixed(4)} s · ${fmtNum(s.y[i], 3)} g`;
+      const val = s.kind === 'mm' ? (s.ymin[i] + s.ymax[i]) / 2 : s.y[i];
+      return `${v.toFixed(4)} s · ${fmtNum(val, 3)} g`;
     },
+    onZoomX: (p) => ensureDetail(p, 'env'),
   });
   plotEnvSpec = makePlot('cvEnvSpec', {
     xlabel: '频率 (Hz)', ylabel: '幅值 (g)',

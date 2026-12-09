@@ -135,8 +135,12 @@
       <div class="btns">
         <button class="primary" id="btnApply">应用频带</button>
         <button class="ghost" id="btnSuggest">智能选带</button>
+        <select id="suggestMode" class="mini" title="选带策略：通用模式不需要轴承参数">
+          <option value="kurt">通用·峭度</option>
+          <option value="harmonic">精准·谐波</option>
+        </select>
       </div>
-      <p class="note" id="suggestNote">智能选带按「带通信号峭度最大」挑共振带，即冲击成分最强的区间。</p>
+      <p class="note" id="suggestNote">默认「通用·峭度」：取带通峭度最高的频带，不需要任何轴承参数；若已知轴承型号与转速，可切「精准·谐波」，按包络谱故障谐波突出度选带，更抗随机尖峰干扰。</p>
     </div>
 
     <div class="card conclusion" id="conclusion">

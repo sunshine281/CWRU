@@ -10,6 +10,10 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset, DataLoader
+import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 # ============ 参数配置 ============
 DATA_DIR = "./CWRU"          # mat文件存放目录
@@ -20,17 +24,19 @@ CLASS_NUM = 10               # 10分类
 # CWRU 10类数据文件名映射（0hp负载下）
 # 你需要从CWRU官网下载对应文件，按这个字典整理
 FILE_MAP = {
-    0:  ["Normal_0.mat"],                           # 正常
-    1:  ["IR007_0.mat"],                             # 内圈0.007
-    2:  ["IR014_0.mat"],                            # 内圈0.014
-    3:  ["IR021_0.mat"],                             # 内圈0.021
-    4:  ["OR007_0.mat"],                             # 外圈0.007
-    5:  ["OR014_0.mat"],                            # 外圈0.014
-    6:  ["OR021_0.mat"],                            # 外圈0.021
-    7:  ["B007_0.mat"],                              # 滚动体0.007
-    8:  ["B014_0.mat"],                              # 滚动体0.014
-    9:  ["B021_0.mat"],                              # 滚动体0.021
+    0:  ["Normal_0.mat"],    # 正常
+    1:  ["IR007_0.mat"],     # 内圈0.007
+    2:  ["IR014_0.mat"],     # 内圈0.014
+    3:  ["IR021_0.mat"],     # 内圈0.021
+    4:  ["OR007_0.mat"],     # 外圈0.007
+    5:  ["OR014_0.mat"],     # 外圈0.014
+    6:  ["OR021_0.mat"],     # 外圈0.021
+    7:  ["B007_0.mat"],      # 滚动体0.007
+    8:  ["B014_0.mat"],      # 滚动体0.014
+    9:  ["B021_0.mat"],      # 滚动体0.021
 }
+
+num_classes = 10
 
 def load_mat_signal(filepath):
     """读取mat文件中的DE振动信号"""
@@ -82,7 +88,7 @@ X_test = X_test[:, np.newaxis, :]
 
 
 class BearingCNN(torch.nn.Module):
-    def __init__(self, in_channels=1, num_classes=10):
+    def __init__(self, in_channels=1, num_classes=num_classes):
         super().__init__()
         # 卷积块1：大卷积核捕捉冲击脉冲（类似包络解调中的共振峰提取）
         self.conv1 = torch.nn.Sequential(
@@ -145,9 +151,15 @@ criterion = torch.nn.CrossEntropyLoss()
 optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
 
 EPOCHS = 50
+PATIENCE = 10
+BEST_PATH = "best_model.pth"
+best_test_acc = 0.0
+patience_counter = 0
+train_losses, test_losses, train_accs, test_accs = [], [], [], []
+
 for epoch in range(EPOCHS):
     model.train()
-    total_loss, correct = 0, 0
+    train_loss, correct = 0, 0
     for X_batch, y_batch in train_loader:
         X_batch, y_batch = X_batch.to(device), y_batch.to(device)
         optimizer.zero_grad()
@@ -155,18 +167,75 @@ for epoch in range(EPOCHS):
         loss = criterion(out, y_batch)
         loss.backward()
         optimizer.step()
-        total_loss += loss.item() * len(y_batch)
+        train_loss += loss.item() * len(y_batch)
         correct += (out.argmax(1) == y_batch).sum().item()
 
-    # 测试集评估
+    train_loss /= len(y_train)
+    train_acc = correct / len(y_train)
+
     model.eval()
+    test_loss, test_correct = 0, 0
     with torch.no_grad():
-        test_correct = 0
         for Xb, yb in test_loader:
             Xb, yb = Xb.to(device), yb.to(device)
-            test_correct += (model(Xb).argmax(1) == yb).sum().item()
+            out = model(Xb)
+            test_loss += criterion(out, yb).item() * len(yb)
+            test_correct += (out.argmax(1) == yb).sum().item()
 
-    train_acc = correct / len(y_train)
+    test_loss /= len(y_test)
     test_acc = test_correct / len(y_test)
-    print(f"Epoch {epoch + 1:2d} | Loss: {total_loss / len(y_train):.4f} | "
-          f"Train Acc: {train_acc:.4f} | Test Acc: {test_acc:.4f}")
+
+    train_losses.append(train_loss)
+    test_losses.append(test_loss)
+    train_accs.append(train_acc)
+    test_accs.append(test_acc)
+
+    print(f"Epoch {epoch + 1:2d} | Loss: {train_loss:.4f}/{test_loss:.4f} | "
+          f"Acc: {train_acc:.4f}/{test_acc:.4f}", end="")
+
+    if test_acc > best_test_acc:
+        best_test_acc = test_acc
+        best_epoch = epoch + 1
+        torch.save(model.state_dict(), BEST_PATH)
+        patience_counter = 0
+        print("  ★ 保存最佳模型")
+    else:
+        patience_counter += 1
+        print(f"  (早停计数 {patience_counter}/{PATIENCE})")
+        if patience_counter >= PATIENCE:
+            print(f"\n早停触发！Epoch {epoch + 1} 后停止训练。")
+            break
+
+print(f"\n加载最佳模型 (Epoch {best_epoch})，测试精度: {best_test_acc:.4f}")
+model.load_state_dict(torch.load(BEST_PATH, map_location=device, weights_only=True))
+joblib.dump(scaler, "scaler.pkl")
+print(f"模型已保存至: {os.path.abspath(BEST_PATH)}")
+print(f"标准化器已保存至: {os.path.abspath('scaler.pkl')}")
+
+# ============ 绘制训练曲线 ============
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+epochs = range(1, len(train_losses) + 1)
+
+ax1.plot(epochs, train_losses, "b-", label="Train Loss", linewidth=2)
+ax1.plot(epochs, test_losses, "r-", label="Test Loss", linewidth=2)
+ax1.axvline(best_epoch, color="g", linestyle="--", label=f"Best Epoch={best_epoch}")
+ax1.set_xlabel("Epoch")
+ax1.set_ylabel("Loss")
+ax1.set_title("Loss Curve")
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+
+ax2.plot(epochs, train_accs, "b-", label="Train Acc", linewidth=2)
+ax2.plot(epochs, test_accs, "r-", label="Test Acc", linewidth=2)
+ax2.axvline(best_epoch, color="g", linestyle="--", label=f"Best Epoch={best_epoch}")
+ax2.set_xlabel("Epoch")
+ax2.set_ylabel("Accuracy")
+ax2.set_title("Accuracy Curve")
+ax2.set_ylim(0.8, 1.02)
+ax2.legend()
+ax2.grid(True, alpha=0.3)
+
+plt.tight_layout()
+curve_path = "training_curves.png"
+plt.savefig(curve_path, dpi=150)
+print(f"训练曲线已保存至: {os.path.abspath(curve_path)}")

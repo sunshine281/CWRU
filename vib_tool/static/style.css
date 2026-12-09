@@ -181,6 +181,7 @@ dl.kv dd.small{font-size:11px;color:var(--txt-dim)}
 .presets button.on{background:rgba(78,168,255,.16);border-color:rgba(78,168,255,.45);color:#b7dcff}
 .btns{display:flex;gap:8px;margin-top:10px}
 .btns button{flex:1;border-radius:7px;padding:7px 0;border:1px solid transparent;font-size:12px}
+.btns select{flex:0 0 auto;align-self:stretch}
 .primary{background:linear-gradient(180deg,#2f7fd0,#2568ac);border-color:#3d8ada;color:#fff}
 .primary:hover{filter:brightness(1.08)}
 .ghost{background:#18222f;border-color:var(--line);color:var(--txt-dim)}

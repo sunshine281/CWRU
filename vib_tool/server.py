@@ -477,18 +477,59 @@ def api_envelope():
     })
 
 
+def env_fault_score(env, fs, ff):
+    """包络谱里故障特征频率（BPFO/BPFI/BSF/FTF 前 10 阶谐波）平均幅值相对谱中位数的倍数。
+    越大说明这条带解调出的周期冲击越清晰 —— 直接衡量"该带适不适合做轴承解调"。"""
+    env = np.asarray(env, dtype=np.float64)
+    ef, ea = avg_amp_spectrum(env - env.mean(), fs, max(64, int(round(fs / 4.0))))
+    df = float(ef[1] - ef[0])
+    w = max(1, int(round(3.0 / df)))  # ±3 Hz 容差，容忍转速波动
+    med = float(np.median(ea)) or 1.0
+    best_s, best_type = 0.0, None
+    for key in ("BPFO", "BPFI", "BSF", "FTF"):
+        f0 = ff[key]
+        if f0 <= 0:
+            continue
+        amps, h = [], 1
+        while h <= 10 and f0 * h < ef[-1] - 3 * df:
+            c = int(round(f0 * h / df))
+            lo, hi = max(0, c - w), min(len(ea), c + w + 1)
+            amps.append(float(ea[lo:hi].max()))
+            h += 1
+        if len(amps) < 3:
+            continue
+        s = float(np.mean(amps)) / med
+        if s > best_s:
+            best_s, best_type = s, key
+    return best_s, best_type
+
+
 @app.route("/api/suggestband")
 def api_suggestband():
-    """谱峭度选带：在候选频带上算带通信号峭度，取峭度最大（冲击性最强）的共振带。"""
+    """智能选带，两种策略：
+    - mode=kurt（默认，通用）：取带通信号峭度最高的候选带。不依赖任何轴承参数，
+      适合没有型号/转速信息的场景；缺点是可能被个别随机尖峰误导。
+    - mode=harmonic（精准）：逐条候选带做包络解调，按「包络谱故障谐波突出度」
+      （BPFO/BPFI/BSF/FTF 前 10 阶谐波平均幅值 ÷ 谱中位数）选最优，
+      直接对准"能否解调出轴承谱线"，需要轴承型号与转速。"""
     fid = request.args["id"]
     ch = request.args.get("ch", "DE")
     meta = get_meta(fid)
     fs = int(request.args.get("fs", meta["fs"]))
     bw = float(request.args.get("bw", 1000))
-    x = get_signal(fid, ch)
+    mode = request.args.get("mode", "kurt")
+    start = max(0, int(request.args.get("start", 0)))
+    n = int(request.args.get("n", 0))
+    x_all = get_signal(fid, ch)
+    x = x_all[start:start + n] if n > 0 else x_all
+    if len(x) < 256:  # 太短的窗口峭度估计不可靠，退回全记录
+        x = x_all
+        start, n = 0, len(x_all)
+    ff = fault_freqs(meta["rpm"], ch)
     ny = fs / 2.0
     grid = []
     best = None
+    best_val = None
     fc = bw / 2 + 100
     while fc + bw / 2 < ny * 0.95:
         lo, hi = fc - bw / 2, fc + bw / 2
@@ -496,14 +537,20 @@ def api_suggestband():
             sos = butter(4, [lo, hi], btype="bandpass", fs=fs, output="sos")
             bp = sosfiltfilt(sos, x)
             k = kurtosis(bp)
+            hs, htype = env_fault_score(np.abs(hilbert(bp)), fs, ff) \
+                if mode == "harmonic" else (0.0, None)
         except Exception:
             fc += max(100.0, bw / 2)
             continue
-        grid.append({"fc": round(fc, 0), "lo": round(lo, 0), "hi": round(hi, 0), "kurt": k})
-        if best is None or k > best["kurt"]:
-            best = {"fc": round(fc, 0), "lo": round(lo, 0), "hi": round(hi, 0), "kurt": k}
+        row = {"fc": round(fc, 0), "lo": round(lo, 0), "hi": round(hi, 0),
+               "kurt": round(k, 3), "hscore": round(hs, 2), "htype": htype}
+        grid.append(row)
+        val = hs if mode == "harmonic" else k
+        if best_val is None or val > best_val:
+            best_val, best = val, row
         fc += max(100.0, bw / 2)
-    return jsonify({"bw": bw, "grid": grid, "best": best})
+    return jsonify({"bw": bw, "mode": mode, "start": start, "n": len(x),
+                    "grid": grid, "best": best})
 
 
 @app.route("/api/compare")
